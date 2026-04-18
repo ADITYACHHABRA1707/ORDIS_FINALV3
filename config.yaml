@@ -1,0 +1,39 @@
+# config.yaml — Clinical Transcription Pipeline
+# ─────────────────────────────────────────────────────────────────────────────
+# MONGO_URI can be overridden via environment variable (takes priority over uri below).
+# Set it in .env or in your GCP Cloud Run environment variables.
+# ─────────────────────────────────────────────────────────────────────────────
+
+mongodb:
+  uri: "xyz"       # overridden by MONGO_URI env var
+  db_name: "xyz"
+  collections:
+    transcripts:        "transcripts"
+    corrected:          "corrected_transcripts"
+    name_memory:        "name_memory"
+    review_queue:       "review_queue"
+    dailyprogressnotes: "dailyprogressnotes"
+    staffhandovers:     "staffhandovers"
+    residentinjuries:   "residentinjuries"
+    customrecords:      "customrecords"
+
+ollama:
+  base_url:        "http://localhost:11434"   # set to http://host.docker.internal:11434 inside Docker
+  model:           "llama3:8b"
+  timeout_seconds: 120
+  max_retries:     3
+
+pipeline:
+  batch_size:          10
+  chunk_size_words:    400
+  chunk_overlap_words: 30
+  confidence_threshold: 0.75
+
+server:
+  host:   "0.0.0.0"
+  port:   8080
+  reload: false
+
+logging:
+  level:    "INFO"
+  log_file: "output/pipeline.log"

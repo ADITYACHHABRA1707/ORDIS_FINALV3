@@ -1,0 +1,52 @@
+# docker-compose.yml — Local development stack
+# ─────────────────────────────────────────────────────────────────────────────
+# Usage:
+#   docker compose up --build
+#
+# API available at:  http://localhost:8000
+# MongoDB available: localhost:27017
+#
+# Ollama must be running on your HOST machine (not in Docker).
+# The api service reaches it via host.docker.internal:11434.
+# ─────────────────────────────────────────────────────────────────────────────
+
+version: "3.9"
+
+services:
+
+  api:
+    build: .
+    container_name: clinical_pipeline_api
+    ports:
+      - "8000:8080"
+    environment:
+      - MONGO_URI=mongodb://mongo:27017
+      # Ollama running on the host machine — accessible from inside the container:
+      - OLLAMA_HOST=http://host.docker.internal:11434
+    depends_on:
+      mongo:
+        condition: service_healthy
+    volumes:
+      - ./output:/app/output      # persist logs
+      - ./config.yaml:/app/config.yaml  # mount config so you can edit without rebuild
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Linux support for host networking
+    restart: unless-stopped
+
+  mongo:
+    image: mongo:7
+    container_name: clinical_pipeline_mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  mongo_data:
+    name: clinical_pipeline_mongo_data
