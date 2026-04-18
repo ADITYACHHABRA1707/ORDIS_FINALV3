@@ -6,7 +6,7 @@
 
 mongodb:
   uri: "xyz"       # overridden by MONGO_URI env var
-  db_name: "xyz"
+  db_name: "ordis-platform-test"
   collections:
     transcripts:        "transcripts"
     corrected:          "corrected_transcripts"
@@ -19,7 +19,7 @@ mongodb:
 
 ollama:
   base_url:        "http://localhost:11434"   # set to http://host.docker.internal:11434 inside Docker
-  model:           "llama3:8b"
+  model:           "gpt-oss:20b"
   timeout_seconds: 120
   max_retries:     3
 
