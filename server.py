@@ -82,6 +82,22 @@ async def lifespan(app: FastAPI):
     yield
     logger.info("Shutting down.")
 
+
+# ─────────────────────────────────────────────
+# App definition  ← MUST be here before add_middleware
+# ─────────────────────────────────────────────
+
+app = FastAPI(
+    title="Clinical Transcription Pipeline",
+    description=(
+        "REST API for correcting Whisper medical transcripts using a local LLM. "
+        "POST a document → pipeline runs automatically in the background. "
+        "No CLI flags. No manual triggers."
+    ),
+    version="3.0.0",
+    lifespan=lifespan,
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -185,17 +201,6 @@ async def ingest_document(
     payload:          dict,
     background_tasks: BackgroundTasks,
 ):
-    """
-    Save any document to the specified collection.
-    The pipeline fires automatically in the background — no extra call needed.
-
-    Supported collections:
-        dailyprogressnotes | staffhandovers | residentinjuries | customrecords | transcripts
-
-    Example:
-        POST /documents/dailyprogressnotes
-        { "residentName": "jon smith", "text": "patient was givn paracetamol 500mg" }
-    """
     if collection not in ALLOWED_COLLECTIONS:
         raise HTTPException(
             status_code=400,
@@ -206,7 +211,6 @@ async def ingest_document(
     result = col.insert_one(payload)
     new_id = str(result.inserted_id)
 
-    # Fire pipeline in background — HTTP response returns immediately
     background_tasks.add_task(_run_pipeline_sync, new_id, collection)
 
     logger.info(f"Ingested doc {new_id} into '{collection}' — pipeline queued.")
@@ -228,7 +232,6 @@ async def ingest_document(
     summary="Get the original document",
 )
 async def get_document(collection: str, doc_id: str):
-    """Fetch the original document by its ID."""
     if collection not in ALLOWED_COLLECTIONS:
         raise HTTPException(400, f"Unknown collection: {collection}")
     col = get_collection(collection)
@@ -244,10 +247,6 @@ async def get_document(collection: str, doc_id: str):
     summary="Get the pipeline-corrected result for a document",
 )
 async def get_document_result(collection: str, doc_id: str):
-    """
-    Fetch the corrected output for a given document.
-    Returns 202 with processing status if the pipeline hasn't finished yet.
-    """
     col = get_collection(collection)
     doc = col.find_one({"_id": _parse_oid(doc_id)})
     if not doc:
@@ -284,7 +283,6 @@ async def list_documents(
     limit:  int = Query(20, ge=1, le=100),
     skip:   int = Query(0,  ge=0),
 ):
-    """List documents with optional status filter."""
     if collection not in ALLOWED_COLLECTIONS:
         raise HTTPException(400, f"Unknown collection: {collection}")
     col   = get_collection(collection)
@@ -294,7 +292,7 @@ async def list_documents(
 
 
 # ─────────────────────────────────────────────
-# Legacy transcript routes (kept for backward compatibility)
+# Legacy transcript routes
 # ─────────────────────────────────────────────
 
 class TranscriptIngestRequest(BaseModel):
@@ -310,10 +308,6 @@ class TranscriptIngestRequest(BaseModel):
     tags=["Transcripts (legacy)"],
 )
 async def ingest_transcript(req: TranscriptIngestRequest, background_tasks: BackgroundTasks):
-    """
-    Legacy ingest endpoint. Prefer POST /documents/transcripts for new integrations.
-    Saves a raw Whisper transcript and auto-triggers the pipeline.
-    """
     col = get_collection("transcripts")
     doc = transcript_schema(
         raw_text   = req.raw_text,
