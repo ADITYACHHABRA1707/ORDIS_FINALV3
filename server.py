@@ -71,20 +71,16 @@ async def lifespan(app: FastAPI):
         logger.info("MongoDB connected.")
     except Exception as e:
         logger.error(f"MongoDB connection failed: {e}")
+
+    try:
+        pl = get_pipeline()
+        app.state.pipeline = pl
+        logger.info("Pipeline initialized at startup.")
+    except Exception as e:
+        logger.error(f"Pipeline startup failed: {e}")
+
     yield
     logger.info("Shutting down.")
-
-
-app = FastAPI(
-    title="Clinical Transcription Pipeline",
-    description=(
-        "REST API for correcting Whisper medical transcripts using a local LLM. "
-        "POST a document → pipeline runs automatically in the background. "
-        "No CLI flags. No manual triggers."
-    ),
-    version="3.0.0",
-    lifespan=lifespan,
-)
 
 app.add_middleware(
     CORSMiddleware,
