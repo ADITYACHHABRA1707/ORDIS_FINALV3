@@ -204,12 +204,17 @@ async def ingest_document(
     Save any document to the specified collection.
     The pipeline fires automatically in the background — no extra call needed.
 
+    Multiple documents for the same resident on the same date are fully supported.
+    Each document receives its own unique MongoDB _id.
+
     Supported collections:
         dailyprogressnotes | staffhandovers | residentinjuries | customrecords | transcripts
 
     Example:
         POST /documents/dailyprogressnotes
-        { "residentName": "jon smith", "text": "patient was givn paracetamol 500mg" }
+        { "residentName": "John Smith", "date": "2024-01-15", "text": "Morning observation..." }
+        POST /documents/dailyprogressnotes
+        { "residentName": "John Smith", "date": "2024-01-15", "text": "Evening observation..." }
     """
     if collection not in ALLOWED_COLLECTIONS:
         raise HTTPException(
@@ -217,11 +222,7 @@ async def ingest_document(
             detail=f"Collection must be one of: {sorted(ALLOWED_COLLECTIONS)}",
         )
 
-    # Stamp every document with status + timestamp so the pipeline can track it
-    # correctly.  Without this, documents have no "status" field and the pipeline's
-    # _fetch_pending query (status $nin ["done","processing"]) matches them
-    # unpredictably — especially dangerous when two same-date docs are submitted
-    # close together, causing concurrent pipeline runs that race on name_memory.
+    # Stamp every document with status + timestamp so the pipeline can track it.
     payload.setdefault("status", "pending")
     payload.setdefault("created_at", datetime.now(timezone.utc))
 
@@ -230,15 +231,14 @@ async def ingest_document(
     try:
         result = col.insert_one(payload)
     except DuplicateKeyError as e:
-        # A unique index on this collection (e.g. residentName+date) was violated.
-        # Return 409 Conflict rather than letting it become a raw 500.
-        logger.warning(f"Duplicate document rejected for '{collection}': {e.details}")
+        # Only name_memory has a unique index now (on `canonical`).
+        # This should not be reachable for document collections.
+        logger.warning(f"Duplicate key rejected for '{collection}': {e.details}")
         raise HTTPException(
             status_code=409,
             detail=(
-                "A document with the same unique fields already exists in "
-                f"'{collection}'. Check for duplicate residentName/date combinations "
-                "or any other unique-indexed fields."
+                f"A document with conflicting unique fields already exists in '{collection}'. "
+                f"Detail: {e.details}"
             ),
         )
     except PyMongoError as e:
@@ -325,14 +325,28 @@ async def get_document_result(collection: str, doc_id: str):
 async def list_documents(
     collection: str,
     status: Optional[str] = Query(None, description="pending | processing | done | error"),
+    resident_name: Optional[str] = Query(None, description="Filter by residentName"),
+    date: Optional[str] = Query(None, description="Filter by date (e.g. 2024-01-15)"),
     limit:  int = Query(20, ge=1, le=100),
     skip:   int = Query(0,  ge=0),
 ):
-    """List documents with optional status filter."""
+    """
+    List documents with optional filters.
+
+    Multiple documents per resident per day are supported — use
+    ?resident_name=John+Smith&date=2024-01-15 to list all entries for a
+    specific resident on a specific date.
+    """
     if collection not in ALLOWED_COLLECTIONS:
         raise HTTPException(400, f"Unknown collection: {collection}")
     col   = get_collection(collection)
-    query = {"status": status} if status else {}
+    query: dict = {}
+    if status:
+        query["status"] = status
+    if resident_name:
+        query["residentName"] = resident_name
+    if date:
+        query["date"] = date
     docs  = list(col.find(query).skip(skip).limit(limit).sort("_id", -1))
     return [_to_str_id(d) for d in docs]
 
