@@ -20,12 +20,14 @@ All config lives in config.yaml  (override MONGO_URI via environment variable).
 import logging
 import sys
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from pydantic import BaseModel, Field
 
 from mongo import get_db, get_collection, transcript_schema, load_config
@@ -71,21 +73,9 @@ async def lifespan(app: FastAPI):
         logger.info("MongoDB connected.")
     except Exception as e:
         logger.error(f"MongoDB connection failed: {e}")
-
-    try:
-        pl = get_pipeline()
-        app.state.pipeline = pl
-        logger.info("Pipeline initialized at startup.")
-    except Exception as e:
-        logger.error(f"Pipeline startup failed: {e}")
-
     yield
     logger.info("Shutting down.")
 
-
-# ─────────────────────────────────────────────
-# App definition  ← MUST be here before add_middleware
-# ─────────────────────────────────────────────
 
 app = FastAPI(
     title="Clinical Transcription Pipeline",
@@ -128,15 +118,24 @@ def _parse_oid(id_str: str) -> ObjectId:
 
 
 def _run_pipeline_sync(transcript_id: str, collection: str):
-    """Sync wrapper — called inside FastAPI BackgroundTasks."""
+    """
+    Sync wrapper — called inside FastAPI BackgroundTasks (runs in a thread pool).
+
+    IMPORTANT: asyncio.new_event_loop() must be followed by set_event_loop() so
+    that any call to asyncio.get_event_loop() inside the coroutine (e.g. in
+    trigger_on_save) receives the correct loop rather than the main thread's loop,
+    which would raise a RuntimeError.
+    """
     import asyncio
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)          # <-- FIX: register before use
     try:
-        loop = asyncio.new_event_loop()
         loop.run_until_complete(trigger_on_save(transcript_id, collection))
     except Exception as e:
         logger.error(f"Background pipeline failed [{transcript_id}]: {e}", exc_info=True)
     finally:
         loop.close()
+        asyncio.set_event_loop(None)      # clean up so other threads aren't affected
 
 
 # ─────────────────────────────────────────────
@@ -201,16 +200,57 @@ async def ingest_document(
     payload:          dict,
     background_tasks: BackgroundTasks,
 ):
+    """
+    Save any document to the specified collection.
+    The pipeline fires automatically in the background — no extra call needed.
+
+    Supported collections:
+        dailyprogressnotes | staffhandovers | residentinjuries | customrecords | transcripts
+
+    Example:
+        POST /documents/dailyprogressnotes
+        { "residentName": "jon smith", "text": "patient was givn paracetamol 500mg" }
+    """
     if collection not in ALLOWED_COLLECTIONS:
         raise HTTPException(
             status_code=400,
             detail=f"Collection must be one of: {sorted(ALLOWED_COLLECTIONS)}",
         )
 
-    col    = get_collection(collection)
-    result = col.insert_one(payload)
+    # Stamp every document with status + timestamp so the pipeline can track it
+    # correctly.  Without this, documents have no "status" field and the pipeline's
+    # _fetch_pending query (status $nin ["done","processing"]) matches them
+    # unpredictably — especially dangerous when two same-date docs are submitted
+    # close together, causing concurrent pipeline runs that race on name_memory.
+    payload.setdefault("status", "pending")
+    payload.setdefault("created_at", datetime.now(timezone.utc))
+
+    col = get_collection(collection)
+
+    try:
+        result = col.insert_one(payload)
+    except DuplicateKeyError as e:
+        # A unique index on this collection (e.g. residentName+date) was violated.
+        # Return 409 Conflict rather than letting it become a raw 500.
+        logger.warning(f"Duplicate document rejected for '{collection}': {e.details}")
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A document with the same unique fields already exists in "
+                f"'{collection}'. Check for duplicate residentName/date combinations "
+                "or any other unique-indexed fields."
+            ),
+        )
+    except PyMongoError as e:
+        logger.error(f"MongoDB insert failed for '{collection}': {e}", exc_info=True)
+        raise HTTPException(
+            status_code=503,
+            detail=f"Database error while saving document: {str(e)}",
+        )
+
     new_id = str(result.inserted_id)
 
+    # Fire pipeline in background — HTTP response returns immediately
     background_tasks.add_task(_run_pipeline_sync, new_id, collection)
 
     logger.info(f"Ingested doc {new_id} into '{collection}' — pipeline queued.")
@@ -232,6 +272,7 @@ async def ingest_document(
     summary="Get the original document",
 )
 async def get_document(collection: str, doc_id: str):
+    """Fetch the original document by its ID."""
     if collection not in ALLOWED_COLLECTIONS:
         raise HTTPException(400, f"Unknown collection: {collection}")
     col = get_collection(collection)
@@ -247,6 +288,10 @@ async def get_document(collection: str, doc_id: str):
     summary="Get the pipeline-corrected result for a document",
 )
 async def get_document_result(collection: str, doc_id: str):
+    """
+    Fetch the corrected output for a given document.
+    Returns 202 with processing status if the pipeline hasn't finished yet.
+    """
     col = get_collection(collection)
     doc = col.find_one({"_id": _parse_oid(doc_id)})
     if not doc:
@@ -283,6 +328,7 @@ async def list_documents(
     limit:  int = Query(20, ge=1, le=100),
     skip:   int = Query(0,  ge=0),
 ):
+    """List documents with optional status filter."""
     if collection not in ALLOWED_COLLECTIONS:
         raise HTTPException(400, f"Unknown collection: {collection}")
     col   = get_collection(collection)
@@ -292,7 +338,7 @@ async def list_documents(
 
 
 # ─────────────────────────────────────────────
-# Legacy transcript routes
+# Legacy transcript routes (kept for backward compatibility)
 # ─────────────────────────────────────────────
 
 class TranscriptIngestRequest(BaseModel):
@@ -308,6 +354,10 @@ class TranscriptIngestRequest(BaseModel):
     tags=["Transcripts (legacy)"],
 )
 async def ingest_transcript(req: TranscriptIngestRequest, background_tasks: BackgroundTasks):
+    """
+    Legacy ingest endpoint. Prefer POST /documents/transcripts for new integrations.
+    Saves a raw Whisper transcript and auto-triggers the pipeline.
+    """
     col = get_collection("transcripts")
     doc = transcript_schema(
         raw_text   = req.raw_text,
