@@ -20,6 +20,8 @@ import logging
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from pymongo.errors import DuplicateKeyError
+
 from mongo import get_collection
 
 if TYPE_CHECKING:
@@ -150,12 +152,23 @@ class LiveNameLoader:
                     name_mgr.mark_validated(full)
                     logger.debug(f"LiveNameLoader: validated existing '{full}'")
             else:
-                # Insert as a new validated canonical
+                # Insert as a new validated canonical.
+                # Wrap in try/except: if two processes seed simultaneously
+                # (e.g. two same-date transcripts triggering startup seeds),
+                # the second insert would hit the unique `canonical` index and
+                # raise a DuplicateKeyError — caught here and handled gracefully.
                 from mongo import name_memory_schema
-                doc = name_memory_schema(canonical=full, validated=True)
-                name_mgr.col.insert_one(doc)
-                logger.info(f"LiveNameLoader: seeded '{full}' into name_memory")
-                seeded += 1
+                try:
+                    doc = name_memory_schema(canonical=full, validated=True)
+                    name_mgr.col.insert_one(doc)
+                    logger.info(f"LiveNameLoader: seeded '{full}' into name_memory")
+                    seeded += 1
+                except DuplicateKeyError:
+                    # Concurrent seed already inserted this name — just ensure validated=True.
+                    logger.debug(
+                        f"LiveNameLoader: concurrent seed for '{full}' — ensuring validated."
+                    )
+                    name_mgr.mark_validated(full)
 
             # Register first + last as variations for partial-mention resolution
             for part in [entry.get("first_name", ""), entry.get("last_name", "")]:
