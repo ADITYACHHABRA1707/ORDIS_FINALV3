@@ -67,25 +67,75 @@ def get_collection(name: str, config_path: str = "config.yaml") -> Collection:
 # Index setup
 # ─────────────────────────────────────────────
 
+def _drop_unique_index_if_exists(col, index_name: str):
+    """
+    Safely drop a named index.  Used to remove any legacy unique compound
+    indexes that would block multiple documents per resident/date.
+    No-ops silently if the index does not exist.
+    """
+    try:
+        existing = {idx["name"] for idx in col.list_indexes()}
+        if index_name in existing:
+            col.drop_index(index_name)
+            logger.info(f"Dropped legacy unique index '{index_name}' from '{col.name}'")
+    except Exception as e:
+        logger.warning(f"Could not drop index '{index_name}' from '{col.name}': {e}")
+
+
 def _ensure_indexes(db: Database, collections: dict):
-    # transcripts
-    db[collections["transcripts"]].create_index(
-        [("patient_id", ASCENDING), ("timestamp", ASCENDING)]
-    )
-    db[collections["transcripts"]].create_index([("status", ASCENDING)])
+    # ── transcripts ──────────────────────────────────────────────────────────
+    transcripts = db[collections["transcripts"]]
+    transcripts.create_index([("patient_id", ASCENDING), ("timestamp", ASCENDING)])
+    transcripts.create_index([("status", ASCENDING)])
 
-    # corrected_transcripts
-    db[collections["corrected"]].create_index([("transcript_id", ASCENDING)])
-    db[collections["corrected"]].create_index([("needs_review", ASCENDING)])
+    # ── corrected_transcripts ────────────────────────────────────────────────
+    corrected = db[collections["corrected"]]
+    corrected.create_index([("transcript_id", ASCENDING)])
+    corrected.create_index([("needs_review", ASCENDING)])
 
-    # name_memory
+    # ── name_memory  (canonical IS unique — intentional) ────────────────────
     db[collections["name_memory"]].create_index(
         [("canonical", ASCENDING)], unique=True
     )
 
-    # review_queue
+    # ── review_queue ─────────────────────────────────────────────────────────
     db[collections["review_queue"]].create_index([("status", ASCENDING)])
     db[collections["review_queue"]].create_index([("created_at", ASCENDING)])
+
+    # ── dailyprogressnotes ───────────────────────────────────────────────────
+    # Multiple entries per resident per day are valid (e.g. morning + evening
+    # notes, different nurses).  Drop any legacy unique compound index that
+    # would wrongly block them, then create a plain lookup index instead.
+    dpn_col_name = collections.get("dailyprogressnotes", "dailyprogressnotes")
+    dpn = db[dpn_col_name]
+    for legacy in ("residentName_1_date_1", "residentname_1_date_1"):
+        _drop_unique_index_if_exists(dpn, legacy)
+    dpn.create_index([("residentName", ASCENDING), ("date", ASCENDING)])
+    dpn.create_index([("status", ASCENDING)])
+    dpn.create_index([("date", ASCENDING)])
+
+    # ── staffhandovers ───────────────────────────────────────────────────────
+    # Same reasoning: multiple handovers on one date are normal.
+    sh_col_name = collections.get("staffhandovers", "staffhandovers")
+    sh = db[sh_col_name]
+    for legacy in ("date_1", "date_1_shift_1"):
+        _drop_unique_index_if_exists(sh, legacy)
+    sh.create_index([("date", ASCENDING)])
+    sh.create_index([("status", ASCENDING)])
+
+    # ── residentinjuries ─────────────────────────────────────────────────────
+    ri_col_name = collections.get("residentinjuries", "residentinjuries")
+    ri = db[ri_col_name]
+    _drop_unique_index_if_exists(ri, "residentName_1_date_1")
+    ri.create_index([("residentName", ASCENDING), ("date", ASCENDING)])
+    ri.create_index([("status", ASCENDING)])
+
+    # ── customrecords ────────────────────────────────────────────────────────
+    cr_col_name = collections.get("customrecords", "customrecords")
+    cr = db[cr_col_name]
+    _drop_unique_index_if_exists(cr, "residentName_1_date_1")
+    cr.create_index([("residentName", ASCENDING), ("date", ASCENDING)])
+    cr.create_index([("status", ASCENDING)])
 
     logger.info("MongoDB indexes ensured.")
 
