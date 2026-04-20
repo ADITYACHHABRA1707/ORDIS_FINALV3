@@ -18,6 +18,7 @@ from typing import Optional
 
 import jellyfish
 from rapidfuzz import fuzz, process as rf_process
+from pymongo.errors import DuplicateKeyError
 
 from mongo import get_collection, name_memory_schema
 
@@ -228,13 +229,27 @@ class NameMemoryManager:
 
         If the name already exists (e.g. seeded from live roster), this
         just bumps the frequency counter and leaves validated unchanged.
+
+        Uses try/except around insert_one to handle the race condition where
+        two pipeline tasks processing same-date transcripts both pass the
+        find_one check simultaneously and both attempt to insert the same
+        canonical name — which would otherwise throw a DuplicateKeyError on
+        the unique `canonical` index and surface as a 500.
         """
         existing = self.col.find_one({"canonical": name})
         if existing:
             self._bump_frequency(name)
             return
-        doc = name_memory_schema(canonical=name, validated=False)
-        self.col.insert_one(doc)
+        try:
+            doc = name_memory_schema(canonical=name, validated=False)
+            self.col.insert_one(doc)
+        except DuplicateKeyError:
+            # Another concurrent pipeline task inserted this name first — safe to ignore.
+            # Just bump frequency so the count stays accurate.
+            logger.debug(
+                f"_insert_new_name: concurrent insert for '{name}' — bumping frequency."
+            )
+            self._bump_frequency(name)
 
     def _bump_frequency(self, canonical: str):
         self.col.update_one(
