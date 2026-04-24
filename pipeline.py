@@ -260,14 +260,16 @@ class ClinicalPipeline:
                         if context_corrections_total is not None:
                             context_corrections_total.extend(ctx_applied)
 
-                    # Merge context terms into prompt so the LLM also fixes
-                    # any misheard terms it encounters in surrounding context.
-                    merged_known = {**(known_names or {}), **(context_terms_for_prompt or {})}
+                    # Merge ONLY names (not context terms) into known_names for the LLM
+                    # Context terms go via the dedicated `context_terms` parameter so they
+                    # appear under the correct "KNOWN CONTEXT TERMS" section of the prompt.
+                    merged_known = {**(known_names or {})}
 
                     correction = self.corrector.process(
-                        raw_text=pre_corrected,     # cleaner input after regex pass
-                        known_names=merged_known,   # names + context terms both injected
+                        raw_text=pre_corrected,
+                        known_names=merged_known,
                         transcript_id=f"{transcript_id}_{path}_{k}",
+                        context_terms=context_terms_for_prompt or {},  # Bug 3 fix
                     )
                     name_resolutions = self.name_mgr.resolve_names(
                         correction["all_detected_names"]
