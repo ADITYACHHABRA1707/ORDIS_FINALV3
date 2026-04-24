@@ -137,6 +137,25 @@ def _ensure_indexes(db: Database, collections: dict):
     cr.create_index([("residentName", ASCENDING), ("date", ASCENDING)])
     cr.create_index([("status", ASCENDING)])
 
+    # ── contextterms — context dictionary ────────────────────────────────────
+    # Indexes cover the core pipeline scope query (status + layer + org/cms/template)
+    # and the Admin search UI (text index on term fields).
+    ctx_col_name = collections.get("contextterms", "contextterms")
+    ctx = db[ctx_col_name]
+    ctx.create_index([("status", ASCENDING), ("layer", ASCENDING)])
+    ctx.create_index([("organizationId", ASCENDING), ("status", ASCENDING)])
+    ctx.create_index([("cmsId", ASCENDING), ("status", ASCENDING)])
+    ctx.create_index([("templateId", ASCENDING), ("status", ASCENDING)])
+    ctx.create_index(
+        [("misheardTerm", TEXT), ("correctTerm", TEXT), ("termName", TEXT)],
+        name="contextterms_text_search",
+    )
+
+    # ── pending_corrections — nurse corrections awaiting Admin review ─────────
+    pc = db["pending_corrections"]
+    pc.create_index([("status", ASCENDING), ("organization_id", ASCENDING)])
+    pc.create_index([("created_at", ASCENDING)])
+
     logger.info("MongoDB indexes ensured.")
 
 
