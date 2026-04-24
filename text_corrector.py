@@ -111,6 +111,7 @@ class TextCorrectionPipeline:
         raw_text: str,
         known_names: Optional[dict] = None,
         transcript_id: Optional[str] = None,
+        context_terms: Optional[dict] = None,
     ) -> dict:
         """
         Correct a full transcript.
@@ -140,7 +141,7 @@ class TextCorrectionPipeline:
 
         for i, chunk in enumerate(chunks):
             logger.info(f"[{label}] Processing chunk {i + 1}/{len(chunks)}")
-            result = self.llm.correct_chunk(chunk, known_names or {})
+            result = self.llm.correct_chunk(chunk, known_names or {}, context_terms or {})
 
             corrected_texts.append(result["cleaned_text"])
             all_detected_names.extend(result["detected_names"])
