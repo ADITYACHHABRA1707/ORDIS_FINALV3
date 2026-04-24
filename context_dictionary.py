@@ -84,8 +84,12 @@ class ContextDictionaryManager:
             if not misheard or not correct or misheard == correct:
                 continue
 
-            # Build match patterns: primary misheardTerm + any aliases
-            patterns = [re.escape(misheard)]
+            # Bug 2 fix: misheardTerm may be a comma-separated list of variants
+            # e.g. "hyper tension , high pretension" → ["hyper tension", "high pretension"]
+            misheard_variants = [v.strip() for v in misheard.split(",") if v.strip()]
+
+            # Build match patterns: all misheardTerm variants + any aliases
+            patterns = [re.escape(v) for v in misheard_variants]
             for alias in term.get("aliases", []):
                 if alias and alias.strip():
                     patterns.append(re.escape(alias.strip()))
@@ -96,7 +100,7 @@ class ContextDictionaryManager:
                 if count > 0:
                     applied.append({
                         "term_id":  str(term["_id"]),
-                        "misheard": misheard,
+                        "misheard": pattern,   # the specific variant that matched
                         "correct":  correct,
                         "layer":    term.get("layer"),
                         "category": term.get("category"),
@@ -117,17 +121,22 @@ class ContextDictionaryManager:
 
     def get_terms_for_prompt(self) -> dict:
         """
-        Returns a flat dict of misheardTerm → correctTerm for LLM prompt injection.
-        This lets the LLM also fix terms it encounters in context, not just
-        the post-processing regex pass.
+        Returns a flat dict of misheardTerm variant → correctTerm for LLM prompt injection.
+        Expands comma-separated misheardTerm fields so each variant is a separate key.
 
-        Format: { "pee ar en": "PRN", "floor tree": "Floor 3", ... }
+        Format: { "high pretension": "Hypertension", "hyper tension": "Hypertension", ... }
         """
-        return {
-            t["misheardTerm"]: t["correctTerm"]
-            for t in self._terms
-            if t.get("misheardTerm") and t.get("correctTerm")
-        }
+        result = {}
+        for t in self._terms:
+            correct = t.get("correctTerm", "").strip()
+            misheard_raw = t.get("misheardTerm", "").strip()
+            if not correct or not misheard_raw:
+                continue
+            for variant in misheard_raw.split(","):
+                variant = variant.strip()
+                if variant:
+                    result[variant] = correct
+        return result
 
     def flag_for_review(
         self,
@@ -228,6 +237,6 @@ class ContextDictionaryManager:
             scope_conditions.append({"layer": "Template", "templateId": tmpl_oid})
 
         return {
-            "status": "Published",
+            "status": {"$in": ["Published", "Active"]},
             "$or": scope_conditions,
         }
