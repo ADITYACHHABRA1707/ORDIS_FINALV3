@@ -29,6 +29,7 @@ from text_corrector import TextCorrectionPipeline
 from name_memory import NameMemoryManager
 from review_api import ReviewQueueManager
 from live_name_loader import LiveNameLoader          # ← NEW
+from context_dictionary import ContextDictionaryManager
 
 # ─────────────────────────────────────────────
 # Fields targeted for LLM text correction (case-sensitive key match)
@@ -235,14 +236,37 @@ class ClinicalPipeline:
         transcript_id: str,
         results_accumulator: list,
         path: str = "",
+        ctx_mgr=None,
+        context_terms_for_prompt: dict = None,
+        context_corrections_total: list = None,
     ):
         if isinstance(doc, dict):
             new_doc = {}
             for k, v in doc.items():
                 if k in FIELDS_TO_CORRECT and isinstance(v, str) and len(v.strip()) > 10:
+
+                    # Pre-correct: run regex context-term substitution before LLM.
+                    # CMS terms overwrite NursingHome which overwrite Template (layer order
+                    # is enforced inside ContextDictionaryManager.apply()).
+                    pre_corrected = v
+                    ctx_applied: list = []
+                    if ctx_mgr is not None:
+                        pre_corrected, ctx_applied = ctx_mgr.apply(v)
+                        if ctx_applied:
+                            logger.info(
+                                f"[{transcript_id}] Context dict: "
+                                f"{len(ctx_applied)} substitution(s) on field '{k}'"
+                            )
+                        if context_corrections_total is not None:
+                            context_corrections_total.extend(ctx_applied)
+
+                    # Merge context terms into prompt so the LLM also fixes
+                    # any misheard terms it encounters in surrounding context.
+                    merged_known = {**(known_names or {}), **(context_terms_for_prompt or {})}
+
                     correction = self.corrector.process(
-                        raw_text=v,
-                        known_names=known_names,
+                        raw_text=pre_corrected,     # cleaner input after regex pass
+                        known_names=merged_known,   # names + context terms both injected
                         transcript_id=f"{transcript_id}_{path}_{k}",
                     )
                     name_resolutions = self.name_mgr.resolve_names(
@@ -253,7 +277,9 @@ class ClinicalPipeline:
                     results_accumulator.append({
                         "field":            f"{path}.{k}".strip("."),
                         "original":         v,
+                        "pre_corrected":    pre_corrected,   # after context dict, before LLM
                         "corrected":        correction["cleaned_text"],
+                        "context_applied":  ctx_applied,     # which terms were substituted
                         "name_resolutions": name_resolutions,
                         "confidence":       correction["confidence_score"],
                         "flags":            correction["all_flags"],
@@ -263,12 +289,14 @@ class ClinicalPipeline:
                     new_doc[k] = self._correct_doc_recursively(
                         v, known_names, transcript_id, results_accumulator,
                         f"{path}.{k}".strip("."),
+                        ctx_mgr, context_terms_for_prompt, context_corrections_total,
                     )
                 elif isinstance(v, list):
                     new_doc[k] = [
                         self._correct_doc_recursively(
                             item, known_names, transcript_id, results_accumulator,
                             f"{path}.{k}[{i}]".strip("."),
+                            ctx_mgr, context_terms_for_prompt, context_corrections_total,
                         ) if isinstance(item, dict) else item
                         for i, item in enumerate(v)
                     ]
@@ -281,6 +309,7 @@ class ClinicalPipeline:
                 self._correct_doc_recursively(
                     item, known_names, transcript_id, results_accumulator,
                     f"{path}[{i}]".strip("."),
+                    ctx_mgr, context_terms_for_prompt, context_corrections_total,
                 ) if isinstance(item, dict) else item
                 for i, item in enumerate(doc)
             ]
@@ -337,10 +366,32 @@ class ClinicalPipeline:
                 if name:
                     self.name_mgr._insert_new_name(name)
 
+        # ── Step B.5: Load context dictionary for this document's scope ───────
+        #
+        # Scoped by the document's own organizationId, cmsId, and templateId.
+        # Only Published terms are loaded; layer priority: CMS > NursingHome > Template.
+        # context_terms_for_prompt is also merged into the LLM prompt so the
+        # model can fix terms it encounters in context (dual correction path).
+        ctx_mgr = ContextDictionaryManager(
+            config_path=self.config_path,
+            cms_id=str(doc.get("cmsId", "")),
+            organization_id=str(doc.get("organizationId", "")),
+            template_id=str(doc.get("templateId", "")),
+        )
+        context_terms_for_prompt = ctx_mgr.get_terms_for_prompt()
+        logger.info(
+            f"[{transcript_id}] Loaded {len(context_terms_for_prompt)} "
+            f"published context term(s) for prompt injection"
+        )
+
         # ── Step C: Recurse through the document, correcting targeted fields ──
         results_accumulator: list = []
+        context_corrections_total: list = []
         new_doc = self._correct_doc_recursively(
-            doc, known_names, transcript_id, results_accumulator, ""
+            doc, known_names, transcript_id, results_accumulator, "",
+            ctx_mgr=ctx_mgr,
+            context_terms_for_prompt=context_terms_for_prompt,
+            context_corrections_total=context_corrections_total,
         )
 
         # ── Step D: Mark done, stringify _id ──────────────────────────────────
@@ -350,23 +401,26 @@ class ClinicalPipeline:
 
         logger.info(
             f"[{transcript_id}] Done — "
-            f"{len(results_accumulator)} field(s) corrected."
+            f"{len(results_accumulator)} field(s) corrected, "
+            f"{len(context_corrections_total)} context term substitution(s) applied."
         )
         # Save corrected result to MongoDB
         self.corrected_col.insert_one({
-            "transcript_id":    transcript_id,
-            "collection":       collection_name,
-            "corrected_document": new_doc,
-            "corrections_made": results_accumulator,
-            "live_names_used":  len(known_names),   # ← audit trail
-            "created_at":       datetime.now(timezone.utc),
+            "transcript_id":          transcript_id,
+            "collection":             collection_name,
+            "corrected_document":     new_doc,
+            "corrections_made":       results_accumulator,
+            "live_names_used":        len(known_names),
+            "context_terms_applied":  context_corrections_total,  # ← audit trail
+            "created_at":             datetime.now(timezone.utc),
         })
         return {
-            "transcript_id":      transcript_id,
-            "collection":         collection_name,
-            "corrected_document": new_doc,
-            "names_injected":     list(set(extracted_names)),
-            "corrections_made":   results_accumulator,
+            "transcript_id":         transcript_id,
+            "collection":            collection_name,
+            "corrected_document":    new_doc,
+            "names_injected":        list(set(extracted_names)),
+            "corrections_made":      results_accumulator,
+            "context_terms_applied": context_corrections_total,
         }
 
     def _enqueue_reviews(
