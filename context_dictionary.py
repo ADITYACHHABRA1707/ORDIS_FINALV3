@@ -218,10 +218,15 @@ class ContextDictionaryManager:
         """
         scope_conditions = []
 
-        # Layer 1 — CMS terms (apply to all nursing homes under this CMS)
+        # Layer 1 — CMS terms
         cms_oid = self._safe_oid(self.cms_id)
         if cms_oid:
             scope_conditions.append({"layer": "CMS", "cmsId": cms_oid})
+        else:
+            # No cmsId on the document — load all CMS terms as fallback.
+            # Mirrors the NursingHome fallback below so CMS vocabulary is
+            # always available even when the doc lacks organisational IDs.
+            scope_conditions.append({"layer": "CMS"})
 
         # Layer 2 — NursingHome base dictionary
         org_oid = self._safe_oid(self.organization_id)
