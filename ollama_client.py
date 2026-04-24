@@ -55,6 +55,7 @@ class OllamaClient:
         self,
         raw_chunk: str,
         known_names: Optional[dict] = None,
+        context_terms: Optional[dict] = None,
     ) -> dict:
         """
         Send a transcript chunk to the LLM for correction.
@@ -70,7 +71,11 @@ class OllamaClient:
         and a flag so the pipeline can route to human review.
         """
         system_prompt = self._build_system_prompt()
-        user_message = self._build_user_message(raw_chunk, known_names or {})
+        user_message = self._build_user_message(
+            raw_chunk,
+            known_names or {},
+            context_terms or {},
+        )
 
         raw_response = self._call_with_retry(system_prompt, user_message)
         if raw_response is None:
@@ -114,13 +119,26 @@ class OllamaClient:
         )
 
     @staticmethod
-    def _build_user_message(raw_chunk: str, known_names: dict) -> str:
+    def _build_user_message(
+        raw_chunk: str,
+        known_names: dict,
+        context_terms: dict = None,
+    ) -> str:
         names_section = (
             json.dumps(known_names, ensure_ascii=False)
             if known_names else "{}"
         )
+        # Context terms section: organisation-specific vocabulary (PRN, Floor 3, etc.)
+        # Injected only when terms are present — keeps prompt concise otherwise.
+        context_section = ""
+        if context_terms:
+            context_section = (
+                f"KNOWN CONTEXT TERMS (organisation vocabulary — fix these mishearings):\n"
+                f"{json.dumps(context_terms, ensure_ascii=False)}\n\n"
+            )
         return (
             f"KNOWN NAMES (use these to fix name mishearings):\n{names_section}\n\n"
+            f"{context_section}"
             f"RAW TRANSCRIPT TO CORRECT:\n{raw_chunk}\n\n"
             "Rules reminder:\n"
             "- Fix only ASR errors, preserve meaning exactly\n"
