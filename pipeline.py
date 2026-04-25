@@ -23,13 +23,14 @@ from typing import Optional
 
 from bson import ObjectId
 from fastapi import APIRouter
+from pydantic import BaseModel, Field
 
 from mongo import get_collection, corrected_transcript_schema, load_config
 from text_corrector import TextCorrectionPipeline
 from name_memory import NameMemoryManager
 from review_api import ReviewQueueManager
-from live_name_loader import LiveNameLoader          # ← NEW
-from context_dictionary import ContextDictionaryManager
+from live_name_loader import LiveNameLoader
+from ollama_client import OllamaClient
 
 # ─────────────────────────────────────────────
 # Fields targeted for LLM text correction (case-sensitive key match)
@@ -236,40 +237,15 @@ class ClinicalPipeline:
         transcript_id: str,
         results_accumulator: list,
         path: str = "",
-        ctx_mgr=None,
-        context_terms_for_prompt: dict = None,
-        context_corrections_total: list = None,
     ):
         if isinstance(doc, dict):
             new_doc = {}
             for k, v in doc.items():
                 if k in FIELDS_TO_CORRECT and isinstance(v, str) and len(v.strip()) > 10:
-
-                    # Pre-correct: run regex context-term substitution before LLM.
-                    # CMS terms overwrite NursingHome which overwrite Template (layer order
-                    # is enforced inside ContextDictionaryManager.apply()).
-                    pre_corrected = v
-                    ctx_applied: list = []
-                    if ctx_mgr is not None:
-                        pre_corrected, ctx_applied = ctx_mgr.apply(v)
-                        if ctx_applied:
-                            logger.info(
-                                f"[{transcript_id}] Context dict: "
-                                f"{len(ctx_applied)} substitution(s) on field '{k}'"
-                            )
-                        if context_corrections_total is not None:
-                            context_corrections_total.extend(ctx_applied)
-
-                    # Merge ONLY names (not context terms) into known_names for the LLM
-                    # Context terms go via the dedicated `context_terms` parameter so they
-                    # appear under the correct "KNOWN CONTEXT TERMS" section of the prompt.
-                    merged_known = {**(known_names or {})}
-
                     correction = self.corrector.process(
-                        raw_text=pre_corrected,
-                        known_names=merged_known,
+                        raw_text=v,
+                        known_names=known_names,
                         transcript_id=f"{transcript_id}_{path}_{k}",
-                        context_terms=context_terms_for_prompt or {},  # Bug 3 fix
                     )
                     name_resolutions = self.name_mgr.resolve_names(
                         correction["all_detected_names"]
@@ -279,9 +255,7 @@ class ClinicalPipeline:
                     results_accumulator.append({
                         "field":            f"{path}.{k}".strip("."),
                         "original":         v,
-                        "pre_corrected":    pre_corrected,   # after context dict, before LLM
                         "corrected":        correction["cleaned_text"],
-                        "context_applied":  ctx_applied,     # which terms were substituted
                         "name_resolutions": name_resolutions,
                         "confidence":       correction["confidence_score"],
                         "flags":            correction["all_flags"],
@@ -291,14 +265,12 @@ class ClinicalPipeline:
                     new_doc[k] = self._correct_doc_recursively(
                         v, known_names, transcript_id, results_accumulator,
                         f"{path}.{k}".strip("."),
-                        ctx_mgr, context_terms_for_prompt, context_corrections_total,
                     )
                 elif isinstance(v, list):
                     new_doc[k] = [
                         self._correct_doc_recursively(
                             item, known_names, transcript_id, results_accumulator,
                             f"{path}.{k}[{i}]".strip("."),
-                            ctx_mgr, context_terms_for_prompt, context_corrections_total,
                         ) if isinstance(item, dict) else item
                         for i, item in enumerate(v)
                     ]
@@ -311,7 +283,6 @@ class ClinicalPipeline:
                 self._correct_doc_recursively(
                     item, known_names, transcript_id, results_accumulator,
                     f"{path}[{i}]".strip("."),
-                    ctx_mgr, context_terms_for_prompt, context_corrections_total,
                 ) if isinstance(item, dict) else item
                 for i, item in enumerate(doc)
             ]
@@ -368,32 +339,10 @@ class ClinicalPipeline:
                 if name:
                     self.name_mgr._insert_new_name(name)
 
-        # ── Step B.5: Load context dictionary for this document's scope ───────
-        #
-        # Scoped by the document's own organizationId, cmsId, and templateId.
-        # Only Published terms are loaded; layer priority: CMS > NursingHome > Template.
-        # context_terms_for_prompt is also merged into the LLM prompt so the
-        # model can fix terms it encounters in context (dual correction path).
-        ctx_mgr = ContextDictionaryManager(
-            config_path=self.config_path,
-            cms_id=str(doc.get("cmsId", "")),
-            organization_id=str(doc.get("organizationId", "")),
-            template_id=str(doc.get("templateId", "")),
-        )
-        context_terms_for_prompt = ctx_mgr.get_terms_for_prompt()
-        logger.info(
-            f"[{transcript_id}] Loaded {len(context_terms_for_prompt)} "
-            f"published context term(s) for prompt injection"
-        )
-
         # ── Step C: Recurse through the document, correcting targeted fields ──
         results_accumulator: list = []
-        context_corrections_total: list = []
         new_doc = self._correct_doc_recursively(
-            doc, known_names, transcript_id, results_accumulator, "",
-            ctx_mgr=ctx_mgr,
-            context_terms_for_prompt=context_terms_for_prompt,
-            context_corrections_total=context_corrections_total,
+            doc, known_names, transcript_id, results_accumulator, ""
         )
 
         # ── Step D: Mark done, stringify _id ──────────────────────────────────
@@ -403,26 +352,23 @@ class ClinicalPipeline:
 
         logger.info(
             f"[{transcript_id}] Done — "
-            f"{len(results_accumulator)} field(s) corrected, "
-            f"{len(context_corrections_total)} context term substitution(s) applied."
+            f"{len(results_accumulator)} field(s) corrected."
         )
         # Save corrected result to MongoDB
         self.corrected_col.insert_one({
-            "transcript_id":          transcript_id,
-            "collection":             collection_name,
-            "corrected_document":     new_doc,
-            "corrections_made":       results_accumulator,
-            "live_names_used":        len(known_names),
-            "context_terms_applied":  context_corrections_total,  # ← audit trail
-            "created_at":             datetime.now(timezone.utc),
+            "transcript_id":    transcript_id,
+            "collection":       collection_name,
+            "corrected_document": new_doc,
+            "corrections_made": results_accumulator,
+            "live_names_used":  len(known_names),   # ← audit trail
+            "created_at":       datetime.now(timezone.utc),
         })
         return {
-            "transcript_id":         transcript_id,
-            "collection":            collection_name,
-            "corrected_document":    new_doc,
-            "names_injected":        list(set(extracted_names)),
-            "corrections_made":      results_accumulator,
-            "context_terms_applied": context_corrections_total,
+            "transcript_id":      transcript_id,
+            "collection":         collection_name,
+            "corrected_document": new_doc,
+            "names_injected":     list(set(extracted_names)),
+            "corrections_made":   results_accumulator,
         }
 
     def _enqueue_reviews(
@@ -603,3 +549,208 @@ async def reseed_names():
         }
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TEST / DEBUG ROUTE
+#
+# POST /pipeline/test
+#
+# Purpose: verify the full correction stack is working without touching any
+# real documents in MongoDB.  Send a wrong transcript + your own system prompt
+# and get back three views of the result:
+#   1. raw_llm        — what the LLM returns for your custom prompt alone
+#   2. pipeline       — what the full TextCorrectionPipeline returns
+#                       (chunking + name injection + context terms)
+#   3. context_pre    — what the text looks like after only the regex
+#                       context-dictionary pass (before the LLM)
+#
+# Nothing is written to MongoDB.  No document status is changed.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestPayload(BaseModel):
+    transcript: str = Field(
+        ...,
+        description="The raw / wrong transcript you want to test against.",
+        example="patient on pee ar en, taken to floor tree for physio with nrs sahra",
+    )
+    system_prompt: str = Field(
+        ...,
+        description="Your custom system prompt — paste any of the module prompts here.",
+        example="You are a clinical transcription correction specialist working in a care home setting. Fix only ASR errors. Return JSON with keys: cleaned_text, detected_names, corrected_names, uncertain_flags, confidence_score.",
+    )
+    # Optional overrides — leave empty to use the live DB values
+    known_names_override: Optional[dict] = Field(
+        default=None,
+        description="Override the live known_names dict. Leave null to pull from nurses + patients DB.",
+    )
+    context_terms_override: Optional[dict] = Field(
+        default=None,
+        description="Override context terms. Leave null to pull from Published contextterms for the given scope.",
+    )
+    # Scope for context dictionary (used only when context_terms_override is null)
+    organization_id: Optional[str] = Field(default=None, description="ObjectId string of the nursing home.")
+    cms_id:          Optional[str] = Field(default=None, description="ObjectId string of the CMS company.")
+    template_id:     Optional[str] = Field(default=None, description="ObjectId string of the template.")
+
+
+@pipeline_router.post(
+    "/test",
+    summary="[DEBUG] Test the correction pipeline with a custom transcript and prompt",
+    tags=["Pipeline", "Debug"],
+)
+async def test_pipeline(payload: TestPayload):
+    """
+    Feed a wrong transcript and your own system prompt into the pipeline
+    and see exactly what each correction layer does to it.
+
+    **Nothing is saved to MongoDB.**
+
+    Response sections:
+    - `meta`            — what names and context terms were loaded
+    - `context_pre`     — text after regex context-dictionary pass only (no LLM)
+    - `raw_llm`         — LLM output using YOUR system_prompt (bypasses chunking)
+    - `pipeline`        — full TextCorrectionPipeline output (chunking + merging + names)
+    - `diff_summary`    — quick comparison of original vs each stage
+    """
+    pl  = get_pipeline()
+    llm = OllamaClient(pl.config_path)
+
+    t0 = time.time()
+
+    # ── 1. Build known_names ─────────────────────────────────────────────────
+    if payload.known_names_override is not None:
+        known_names = payload.known_names_override
+        names_source = "override"
+    else:
+        known_names: dict = {}
+        try:
+            known_names.update(pl.name_mgr.get_names_for_prompt())
+        except Exception:
+            pass
+        try:
+            known_names.update(pl.name_loader.get_all_names_for_prompt())
+        except Exception:
+            pass
+        names_source = "live_db"
+
+    # ── 2. Build context_terms ────────────────────────────────────────────────
+    context_terms: dict = {}
+    ctx_applied_pre: list = []
+
+    if payload.context_terms_override is not None:
+        context_terms = payload.context_terms_override
+        ctx_source = "override"
+    else:
+        try:
+            # Import here to avoid circular at module level if not yet present
+            from context_dictionary import ContextDictionaryManager
+            ctx_mgr = ContextDictionaryManager(
+                config_path=pl.config_path,
+                cms_id=payload.cms_id or "",
+                organization_id=payload.organization_id or "",
+                template_id=payload.template_id or "",
+            )
+            context_terms = ctx_mgr.get_terms_for_prompt()
+            ctx_source = "live_db"
+        except ImportError:
+            ctx_mgr = None
+            ctx_source = "unavailable (context_dictionary.py not found)"
+
+    # ── 3. Context dictionary pre-pass (regex only, no LLM) ──────────────────
+    text_after_context = payload.transcript
+    if ctx_mgr is not None:
+        text_after_context, ctx_applied_pre = ctx_mgr.apply(payload.transcript)
+
+    # ── 4. Raw LLM call with YOUR custom system prompt ────────────────────────
+    # Build user message the same way OllamaClient does, but swap the system prompt
+    # for whatever you sent in the payload — this lets you test module-specific
+    # prompts (Progress Notes, Staff Handover, Incident Report, etc.) directly.
+    merged_known = {**known_names, **context_terms}
+    user_msg = OllamaClient._build_user_message(
+        text_after_context,   # feed pre-corrected text
+        merged_known,
+    )
+
+    raw_llm_result: dict = {}
+    try:
+        raw_response = llm._call_with_retry(payload.system_prompt, user_msg)
+        if raw_response:
+            raw_llm_result = OllamaClient._parse_llm_response(raw_response, text_after_context)
+        else:
+            raw_llm_result = {"error": "LLM returned no response — check Ollama is running."}
+    except Exception as e:
+        raw_llm_result = {"error": str(e)}
+
+    # ── 5. Full pipeline pass (chunking + standard system prompt + names) ─────
+    pipeline_result: dict = {}
+    try:
+        pipeline_result = pl.corrector.process(
+            raw_text=text_after_context,
+            known_names=merged_known,
+            transcript_id="test_run",
+        )
+        # Resolve any detected names against name_memory for the full picture
+        pipeline_result["name_resolutions"] = pl.name_mgr.resolve_names(
+            pipeline_result.get("all_detected_names", [])
+        )
+        # Remove verbose chunk_results by default to keep response readable
+        pipeline_result.pop("chunk_results", None)
+    except Exception as e:
+        pipeline_result = {"error": str(e)}
+
+    elapsed = round(time.time() - t0, 2)
+
+    # ── 6. Diff summary ────────────────────────────────────────────────────────
+    original       = payload.transcript
+    after_ctx      = text_after_context
+    after_pipeline = pipeline_result.get("cleaned_text", "")
+    after_raw_llm  = raw_llm_result.get("cleaned_text", "")
+
+    def _changed(a: str, b: str) -> bool:
+        return a.strip() != b.strip()
+
+    return {
+        "meta": {
+            "elapsed_seconds":    elapsed,
+            "names_source":       names_source,
+            "known_names_count":  len(known_names),
+            "context_source":     ctx_source,
+            "context_terms_count": len(context_terms),
+            "scope": {
+                "organization_id": payload.organization_id,
+                "cms_id":          payload.cms_id,
+                "template_id":     payload.template_id,
+            },
+        },
+        "stages": {
+            # Stage 1: only the regex context-dict pass
+            "context_pre": {
+                "text":          after_ctx,
+                "substitutions": ctx_applied_pre,
+                "changed":       _changed(original, after_ctx),
+            },
+            # Stage 2: your custom prompt fed to the LLM
+            "raw_llm": {
+                "system_prompt_used": payload.system_prompt,
+                "input_text":         after_ctx,
+                "output":             raw_llm_result,
+                "changed":            _changed(after_ctx, after_raw_llm),
+            },
+            # Stage 3: full standard pipeline (chunker + default clinical prompt)
+            "pipeline": {
+                "input_text": after_ctx,
+                "output":     pipeline_result,
+                "changed":    _changed(after_ctx, after_pipeline),
+            },
+        },
+        "diff_summary": {
+            "original":            original,
+            "after_context_dict":  after_ctx,
+            "after_raw_llm":       after_raw_llm,
+            "after_pipeline":      after_pipeline,
+            "context_dict_changed": _changed(original, after_ctx),
+            "raw_llm_changed":      _changed(original, after_raw_llm),
+            "pipeline_changed":     _changed(original, after_pipeline),
+        },
+    }
