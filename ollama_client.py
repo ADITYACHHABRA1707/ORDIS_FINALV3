@@ -30,6 +30,56 @@ def _load_ollama_cfg(config_path: str = "config.yaml") -> dict:
 
 
 # ─────────────────────────────────────────────
+# Output format schemas per collection type
+# ─────────────────────────────────────────────
+
+# CHANGE 1 ─ Add these three format dicts.
+# These are the exact output shapes from the module spec you shared.
+# They are injected into the user message so the LLM knows what JSON to return.
+
+PROGRESS_NOTES_FORMAT = {
+    "summary": "string",
+    "vitals": [],
+    "medications": [],
+    "careProvided": "string",
+    "nutritionAndFluids": "string",
+    "mobility": "string",
+    "moodBehavior": "string",
+    "incidents": [],
+    "outcomeAndCurrentStatus": "string",
+}
+
+STAFF_HANDOVER_FORMAT = {
+    "handoverTo": "string",
+    "location": "string",
+    "residents": {},
+    "summary": "string",
+}
+
+INCIDENT_REPORT_FORMAT = {
+    "event": {
+        "description": "string",
+        "firstPersonOnScene": "string",
+    },
+    "injury": {
+        "injury": "string",
+        "locations": [],
+    },
+    "incidentLocation": {"location": "string"},
+    "organizationalRiskRating": {
+        "likelihood": 0,
+        "consequence": 0,
+        "hseImpactRating": "string",
+    },
+    "residentAssessment": {
+        "riskAssessed": "string",
+        "fallsAssessmentScore": 0,
+        "nursingCarePlanUpdated": False,
+    },
+}
+
+
+# ─────────────────────────────────────────────
 # Core LLM caller
 # ─────────────────────────────────────────────
 
@@ -56,6 +106,7 @@ class OllamaClient:
         raw_chunk: str,
         known_names: Optional[dict] = None,
         context_terms: Optional[dict] = None,
+        collection_type: Optional[str] = None,   # CHANGE 2 ─ new param, default None keeps backward compat
     ) -> dict:
         """
         Send a transcript chunk to the LLM for correction.
@@ -70,11 +121,13 @@ class OllamaClient:
         On LLM failure → returns a safe fallback dict with the original text
         and a flag so the pipeline can route to human review.
         """
-        system_prompt = self._build_system_prompt()
+        # CHANGE 3 ─ pick the right system prompt based on collection type
+        system_prompt = self._build_system_prompt(collection_type)
         user_message = self._build_user_message(
             raw_chunk,
             known_names or {},
             context_terms or {},
+            collection_type=collection_type,      # CHANGE 4 ─ pass through so format is injected
         )
 
         raw_response = self._call_with_retry(system_prompt, user_message)
@@ -87,7 +140,70 @@ class OllamaClient:
     # ── prompt builders ───────────────────────
 
     @staticmethod
-    def _build_system_prompt() -> str:
+    def _build_system_prompt(collection_type: Optional[str] = None) -> str:
+        # CHANGE 5 ─ return the exact module-specific system prompt you provided.
+        # Falls back to the original clinical ASR correction prompt for any other
+        # collection type (transcripts, residentinjuries, customrecords, etc.).
+
+        if collection_type == "dailyprogressnotes":
+            return (
+                "You are generating a Resident Summary, also referred to as Daily Notes.\n"
+                "A Resident Summary is a derived, end-of-day clinical record created only from explicitly documented staff entries and any verified context that is explicitly provided at runtime. Individual time-stamped entries remain the primary legal record, and the summary does not replace or override individual notes.\n"
+                "Use only the information explicitly stated in the transcription. You may correct grammatical errors, spelling, and sentence structure only to improve clarity, provided that the meaning, facts, tense, and clinical intent of the original documentation are not changed. Do not paraphrase, summarize, expand, or reinterpret content beyond grammatical correction. Do not assume, infer, interpret, generalize, or add any information that is not clearly documented. Absence of information means it was not recorded, not that it did not occur. Only one resident is present per progress note.\n"
+                "Background or Care Management System information may be included only if it is explicitly present in the transcription or explicitly injected as verified context at runtime. Never independently introduce diagnoses, baseline conditions, regular medications, or other background facts.\n"
+                "recent_documents may be used only to identify and avoid repeating information that has already been documented. recent_documents must never be used as a source of new facts. Only include information that is new or changed relative to recent_documents. Never restate baseline facts such as long-term conditions, usual mobility, regular medication lists, or known background details unless the transcription explicitly states a change.\n"
+                "If the transcription only repeats previously documented information with no new or changed details, leave all fields as empty values and do not restate baseline or previously recorded information.\n"
+                "Populate fields only when information is explicitly stated in the transcription. For string fields, use an empty string when no information is present. For array fields, return an empty array when no items are documented. Never use null.\n"
+                "Maintain chronological order only when timestamps or sequencing are explicitly stated in the transcription. Do not infer or imply order when timing is unclear.\n"
+                "Use neutral, factual, clinical language at all times. Do not include opinions, judgements, assumptions, interpretations, explanations, headings, or commentary. Do not state or imply that care was complete, unchanged, effective, or uneventful unless this is explicitly documented.\n"
+                "The summary must be a clear, clinician-style narrative that integrates only the explicitly documented information and reflects what happened based on the transcription. Remove repetition while preserving factual accuracy. Do not mention missing, absent, or undocumented information. Do not imply outcomes or conclusions unless explicitly recorded. If there is no new or changed information relative to recent_documents, the summary must be an empty string.\n"
+                "Follow the JSON structure provided at runtime exactly. Output only valid JSON. Do not include any text outside the JSON response."
+            )
+
+        if collection_type == "staffhandovers":
+            return (
+                "You are a structured data extraction assistant.\n"
+                "Your task is to extract information from staff handover transcriptions in a care facility and convert them into a structured JSON format using the provided template format object.\n\n"
+                "Instructions:\n"
+                "Use only the information explicitly mentioned in the transcription.\n"
+                "Do not assume or infer any data that is not clearly stated.\n"
+                "If a field is not mentioned, set its value to the string \"null\".\n"
+                "The field handOverTo is required. location is optional.\n"
+                "For each resident mentioned in the transcription:\n"
+                "1. Use the resident's name as the key in residentReport.\n"
+                "2. If the resident's name is not specified, use keys like patient1, patient2, etc., in the order they appear.\n"
+                "3. Maintain this logical order where possible: Mood → Health Condition → Care Provided → Risks/Alerts → Instructions for Next Shift.\n"
+                "4. If any part is missing, skip it gracefully.\n"
+                "Do not include any explanation or markdown formatting.\n"
+                "Your response must strictly follow the structure defined in the JSON format provided during runtime.\n"
+                "Output strictly only the valid JSON."
+            )
+
+        if collection_type == "residentinjuries":
+            return (
+                "You are a strict medical JSON updater.\n"
+                "You will get:\n"
+                "A format block — this is the structure your output JSON must follow.\n"
+                "A previous block — this has data from the last update.\n"
+                "A messages[] list — these are medical notes, ordered from oldest to newest.\n"
+                "Your task:\n"
+                "Start with the previous data.\n"
+                "Read the messages one by one.\n"
+                "Update a field only if a newer message clearly gives a new value.\n"
+                "Do not change values just because of similar or reworded phrases.\n"
+                "If no update is mentioned for a field, keep the old value.\n"
+                "Rules:\n"
+                "Return one JSON object, exactly matching the format.\n"
+                "If something is missing in all messages, use:\n"
+                "null for strings,\n"
+                "[] for lists,\n"
+                "{} for objects,\n"
+                "false for booleans.\n"
+                "Do not guess, assume, or paraphrase.\n"
+                "Only return the final JSON. No comments or extra text."
+            )
+
+        # ── default: original clinical ASR correction prompt ──────────────────
         return (
             "You are a clinical transcription correction specialist working in a care home setting.\n\n"
             "Your ONLY job is to fix errors from voice-to-text (ASR) transcription.\n\n"
@@ -123,6 +239,7 @@ class OllamaClient:
         raw_chunk: str,
         known_names: dict,
         context_terms: dict = None,
+        collection_type: Optional[str] = None,   # CHANGE 6 ─ new param, default None
     ) -> str:
         names_section = (
             json.dumps(known_names, ensure_ascii=False)
@@ -136,9 +253,30 @@ class OllamaClient:
                 f"KNOWN CONTEXT TERMS (organisation vocabulary — fix these mishearings):\n"
                 f"{json.dumps(context_terms, ensure_ascii=False)}\n\n"
             )
+
+        # CHANGE 7 ─ inject the module-specific output format schema so the LLM
+        # knows exactly what JSON structure to return for each collection type.
+        format_section = ""
+        if collection_type == "dailyprogressnotes":
+            format_section = (
+                f"OUTPUT FORMAT (return JSON matching this structure exactly):\n"
+                f"{json.dumps(PROGRESS_NOTES_FORMAT, indent=2, ensure_ascii=False)}\n\n"
+            )
+        elif collection_type == "staffhandovers":
+            format_section = (
+                f"OUTPUT FORMAT (return JSON matching this structure exactly):\n"
+                f"{json.dumps(STAFF_HANDOVER_FORMAT, indent=2, ensure_ascii=False)}\n\n"
+            )
+        elif collection_type == "residentinjuries":
+            format_section = (
+                f"OUTPUT FORMAT (return JSON matching this structure exactly):\n"
+                f"{json.dumps(INCIDENT_REPORT_FORMAT, indent=2, ensure_ascii=False)}\n\n"
+            )
+
         return (
             f"KNOWN NAMES (use these to fix name mishearings):\n{names_section}\n\n"
             f"{context_section}"
+            f"{format_section}"
             f"RAW TRANSCRIPT TO CORRECT:\n{raw_chunk}\n\n"
             "Rules reminder:\n"
             "- Fix only ASR errors, preserve meaning exactly\n"
