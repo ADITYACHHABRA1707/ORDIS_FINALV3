@@ -37,42 +37,63 @@ def _load_ollama_cfg(config_path: str = "config.yaml") -> dict:
 # These are the exact output shapes from the module spec you shared.
 # They are injected into the user message so the LLM knows what JSON to return.
 
+# Exact output shape from the Progress Notes sample response.
+# vitals and medications show one example item so the LLM knows
+# the exact sub-field names and value types expected.
 PROGRESS_NOTES_FORMAT = {
-    "summary": "string",
-    "vitals": [],
-    "medications": [],
-    "careProvided": "string",
-    "nutritionAndFluids": "string",
-    "mobility": "string",
-    "moodBehavior": "string",
+    "summary": "",
+    "vitals": [
+        {"temperature": 0.0, "pulse": 0, "bloodPressure": "", "time": ""}
+    ],
+    "medications": [
+        {"medicine": "", "given": False, "time": ""}
+    ],
+    "careProvided": "",
+    "nutritionAndFluids": "",
+    "mobility": "",
+    "moodBehavior": "",
     "incidents": [],
-    "outcomeAndCurrentStatus": "string",
+    "outcomeAndCurrentStatus": "",
 }
 
+# Exact output shape from the Staff Handover sample response.
+# residents is a dict keyed by resident name; each value has the exact
+# sub-fields from the sample so the LLM mirrors them precisely.
 STAFF_HANDOVER_FORMAT = {
-    "handoverTo": "string",
-    "location": "string",
-    "residents": {},
-    "summary": "string",
+    "handoverTo": "",
+    "location": "",
+    "residents": {
+        "<residentName>": {
+            "summary": "",
+            "medicalUpdate": "",
+            "careProvided": "",
+            "risksAlerts": "",
+            "followUp": "",
+        }
+    },
+    "summary": "",
 }
 
+# Exact output shape from the Incident Report sample response.
 INCIDENT_REPORT_FORMAT = {
     "event": {
-        "description": "string",
-        "firstPersonOnScene": "string",
+        "description": "",
+        "firstPersonOnScene": "",
     },
     "injury": {
-        "injury": "string",
+        "injury": "",
         "locations": [],
     },
-    "incidentLocation": {"location": "string"},
+    "incidentLocation": {
+        "location": "",
+    },
     "organizationalRiskRating": {
         "likelihood": 0,
         "consequence": 0,
-        "hseImpactRating": "string",
+        "hseImpactRating": "",
     },
     "residentAssessment": {
-        "riskAssessed": "string",
+        "riskAssessed": "",
         "fallsAssessmentScore": 0,
         "nursingCarePlanUpdated": False,
     },
@@ -133,9 +154,9 @@ class OllamaClient:
         raw_response = self._call_with_retry(system_prompt, user_message)
         if raw_response is None:
             logger.warning("LLM call failed after all retries — routing to human review.")
-            return self._fallback_response(raw_chunk)
+            return self._fallback_response(raw_chunk, collection_type)
 
-        return self._parse_llm_response(raw_response, raw_chunk)
+        return self._parse_llm_response(raw_response, raw_chunk, collection_type)
 
     # ── prompt builders ───────────────────────
 
@@ -273,6 +294,17 @@ class OllamaClient:
                 f"{json.dumps(INCIDENT_REPORT_FORMAT, indent=2, ensure_ascii=False)}\n\n"
             )
 
+        # The closing instruction differs: module collections tell the LLM to follow
+        # the format block already injected above; the default ASR path lists the 5 keys.
+        MODULE_COLLECTIONS = {"dailyprogressnotes", "staffhandovers", "residentinjuries"}
+        if collection_type in MODULE_COLLECTIONS:
+            closing = "Follow the OUTPUT FORMAT exactly. Output only valid JSON. No extra text."
+        else:
+            closing = (
+                "Return JSON with exactly these keys:\n"
+                "cleaned_text, detected_names, corrected_names, uncertain_flags, confidence_score"
+            )
+
         return (
             f"KNOWN NAMES (use these to fix name mishearings):\n{names_section}\n\n"
             f"{context_section}"
@@ -282,8 +314,7 @@ class OllamaClient:
             "- Fix only ASR errors, preserve meaning exactly\n"
             "- If unsure about a correction, keep original and add to uncertain_flags\n"
             "- Never change drug names or dosages unless clearly a typo\n\n"
-            "Return JSON with exactly these keys:\n"
-            "cleaned_text, detected_names, corrected_names, uncertain_flags, confidence_score"
+            f"{closing}"
         )
 
     # ── HTTP + retry ──────────────────────────
@@ -341,10 +372,24 @@ class OllamaClient:
 
     # ── response parsing ──────────────────────
 
+    # Collections that return their own module-specific JSON shape directly.
+    # For these, _parse_llm_response returns the raw parsed dict as-is instead
+    # of re-wrapping it into the generic 5-key ASR correction schema.
+    _MODULE_COLLECTIONS = {"dailyprogressnotes", "staffhandovers", "residentinjuries"}
+
     @staticmethod
-    def _parse_llm_response(raw: str, original_chunk: str) -> dict:
+    def _parse_llm_response(
+        raw: str,
+        original_chunk: str,
+        collection_type: Optional[str] = None,
+    ) -> dict:
         """
         Safely parse the LLM JSON response.
+
+        - Module collections (dailyprogressnotes / staffhandovers / residentinjuries):
+          returns the parsed JSON exactly as the LLM produced it — no re-wrapping.
+        - All other collections: normalises into the 5-key ASR correction schema.
+
         Falls back gracefully if JSON is malformed.
         """
         # Strip markdown fences if model wrapped output anyway
@@ -364,12 +409,16 @@ class OllamaClient:
                     parsed = json.loads(text[start:end])
                 except json.JSONDecodeError:
                     logger.error("Could not parse LLM JSON — using fallback.")
-                    return OllamaClient._fallback_response(original_chunk)
+                    return OllamaClient._fallback_response(original_chunk, collection_type)
             else:
                 logger.error("No JSON object found in LLM response — using fallback.")
-                return OllamaClient._fallback_response(original_chunk)
+                return OllamaClient._fallback_response(original_chunk, collection_type)
 
-        # Validate required keys; fill missing ones safely
+        # ── Module-specific collections: return raw LLM output as-is ─────────
+        if collection_type in OllamaClient._MODULE_COLLECTIONS:
+            return parsed
+
+        # ── Default: normalise into the generic 5-key ASR correction schema ──
         return {
             "cleaned_text": parsed.get("cleaned_text", original_chunk),
             "detected_names": parsed.get("detected_names", []),
@@ -379,11 +428,64 @@ class OllamaClient:
         }
 
     @staticmethod
-    def _fallback_response(original_chunk: str) -> dict:
+    def _fallback_response(
+        original_chunk: str,
+        collection_type: Optional[str] = None,
+    ) -> dict:
         """
         Safe fallback when LLM is unavailable or response is unparseable.
-        Routes transcript to human review.
+
+        - Module collections: returns an empty shell matching their output format,
+          with a _pipeline_error key so the caller knows it needs human review.
+        - Default: returns original text with LLM_UNAVAILABLE flag.
         """
+        if collection_type == "dailyprogressnotes":
+            return {
+                "summary": "",
+                "vitals": [],
+                "medications": [],
+                "careProvided": "",
+                "nutritionAndFluids": "",
+                "mobility": "",
+                "moodBehavior": "",
+                "incidents": [],
+                "outcomeAndCurrentStatus": "",
+                "_pipeline_error": "LLM_UNAVAILABLE — needs human review",
+            }
+        if collection_type == "staffhandovers":
+            return {
+                "handoverTo": "",
+                "location": "",
+                "residents": {},
+                "summary": "",
+                "_pipeline_error": "LLM_UNAVAILABLE — needs human review",
+            }
+        if collection_type == "residentinjuries":
+            return {
+                "event": {
+                    "description": "",
+                    "firstPersonOnScene": "",
+                },
+                "injury": {
+                    "injury": "",
+                    "locations": [],
+                },
+                "incidentLocation": {
+                    "location": "",
+                },
+                "organizationalRiskRating": {
+                    "likelihood": 0,
+                    "consequence": 0,
+                    "hseImpactRating": "",
+                },
+                "residentAssessment": {
+                    "riskAssessed": "",
+                    "fallsAssessmentScore": 0,
+                    "nursingCarePlanUpdated": False,
+                },
+                "_pipeline_error": "LLM_UNAVAILABLE — needs human review",
+            }
+        # ── default ASR fallback ──────────────────────────────────────────────
         return {
             "cleaned_text": original_chunk,   # Return original unchanged
             "detected_names": [],
