@@ -1,18 +1,21 @@
+
+Copy
+
 """
 pipeline.py — Clinical pipeline orchestrator (REST-triggered only).
-
+ 
 The pipeline is designed to be triggered exclusively via REST API calls.
 There are no required CLI flags — all execution flows through FastAPI endpoints.
-
+ 
 Collections processed (in priority order so nurse names are available first):
     staffhandovers → dailyprogressnotes → residentinjuries → customrecords
-
+ 
 FastAPI routes (mounted in server.py):
     POST /pipeline/run                  → process next batch of pending docs
     POST /pipeline/run/{id}?collection= → process one specific document
     GET  /pipeline/status               → per-collection counts + config
 """
-
+ 
 import asyncio
 import json 
 import logging
@@ -20,22 +23,22 @@ import sys
 import time
 from datetime import datetime, timezone
 from typing import Optional
-
+ 
 from bson import ObjectId
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
-
+ 
 from mongo import get_collection, corrected_transcript_schema, load_config
 from text_corrector import TextCorrectionPipeline
 from name_memory import NameMemoryManager
 from review_api import ReviewQueueManager
 from live_name_loader import LiveNameLoader
 from ollama_client import OllamaClient
-
+ 
 # ─────────────────────────────────────────────
 # Fields targeted for LLM text correction (case-sensitive key match)
 # ─────────────────────────────────────────────
-
+ 
 FIELDS_TO_CORRECT = [
     # shared
     "text", "summary", "status",
@@ -46,7 +49,7 @@ FIELDS_TO_CORRECT = [
     # customrecords
     "notes",
 ]
-
+ 
 # Collections processed in priority order (staffhandovers first so nurse names
 # are extracted and persisted before the other collections run).
 ORDERED_COLLECTIONS = [
@@ -55,46 +58,46 @@ ORDERED_COLLECTIONS = [
     "residentinjuries",
     "customrecords",
 ]
-
+ 
 logger = logging.getLogger(__name__)
-
-
+ 
+ 
 # ─────────────────────────────────────────────
 # Pipeline Orchestrator
 # ─────────────────────────────────────────────
-
+ 
 class ClinicalPipeline:
     """
     Main pipeline orchestrator.
-
+ 
     Typical usage (called by FastAPI background tasks):
         pipeline = ClinicalPipeline()
         stats    = pipeline.run_batch()            # process pending batch
         result   = pipeline.process_single(id, collection)  # process one doc
     """
-
+ 
     def __init__(self, config_path: str = "config.yaml"):
         self.cfg = load_config(config_path)
         self.config_path = config_path
         self.batch_size = self.cfg["pipeline"]["batch_size"]
         self.confidence_threshold = self.cfg["pipeline"]["confidence_threshold"]
-
+ 
         self.transcripts_col = get_collection("transcripts", config_path)
         self.corrected_col   = get_collection("corrected",   config_path)
-
+ 
         self.corrector  = TextCorrectionPipeline(config_path)
         self.name_mgr   = NameMemoryManager(config_path)
         self.review_mgr = ReviewQueueManager(config_path)
-
+ 
         # ── Live name loader: nurses + patients from MongoDB ──────────────────
         self.name_loader = LiveNameLoader(config_path)
         self._seed_live_names()                         # runs once at startup
         # ─────────────────────────────────────────────────────────────────────
-
+ 
         logger.info("ClinicalPipeline initialised.")
-
+ 
     # ── startup seed ──────────────────────────────────────────────────────────
-
+ 
     def _seed_live_names(self):
         """
         On startup, seed every nurse + patient name from the live DB into
@@ -111,13 +114,13 @@ class ClinicalPipeline:
             )
         except Exception as e:
             logger.error(f"Live name seed failed (pipeline will continue): {e}")
-
+ 
     # ── public API ────────────────────────────
-
+ 
     def run_batch(self) -> dict:
         """
         Process one batch of pending transcripts across all managed collections.
-
+ 
         Returns:
             {
                 "processed":        int,
@@ -132,11 +135,11 @@ class ClinicalPipeline:
             logger.info("No pending documents — batch complete.")
             return {"processed": 0, "succeeded": 0, "failed": 0,
                     "queued_for_review": 0, "results": []}
-
+ 
         logger.info(f"Processing batch of {len(pending)} document(s)…")
         stats = {"processed": 0, "succeeded": 0, "failed": 0,
                  "queued_for_review": 0, "results": []}
-
+ 
         for doc in pending:
             transcript_id   = str(doc["_id"])
             collection_name = doc.get("_collection", "transcripts")
@@ -152,14 +155,14 @@ class ClinicalPipeline:
                 self._mark_status(transcript_id, "error", collection_name)
                 stats["failed"] += 1
             stats["processed"] += 1
-
+ 
         logger.info(
             f"Batch complete — processed={stats['processed']}, "
             f"succeeded={stats['succeeded']}, failed={stats['failed']}, "
             f"queued_for_review={stats['queued_for_review']}"
         )
         return stats
-
+ 
     def process_single(
         self,
         transcript_id: str,
@@ -167,7 +170,7 @@ class ClinicalPipeline:
     ) -> dict:
         """
         Process a specific document by its MongoDB _id.
-
+ 
         Args:
             transcript_id:   MongoDB ObjectId as string.
             collection_name: Which collection the document lives in.
@@ -186,9 +189,9 @@ class ClinicalPipeline:
             "success":       True,
             "output":        result_doc,
         }
-
+ 
     # ── status helper ─────────────────────────
-
+ 
     def _mark_status(
         self,
         transcript_id: str,
@@ -206,9 +209,9 @@ class ClinicalPipeline:
             }},
         )
         logger.debug(f"[{transcript_id}] status → {status} in '{target}'")
-
+ 
     # ── recursive schema processors ───────────
-
+ 
     def _extract_names_recursively(self, doc) -> list:
         names = []
         name_keys = {
@@ -229,7 +232,7 @@ class ClinicalPipeline:
             for item in doc:
                 names.extend(self._extract_names_recursively(item))
         return names
-
+ 
     def _correct_doc_recursively(
         self,
         doc,
@@ -237,6 +240,7 @@ class ClinicalPipeline:
         transcript_id: str,
         results_accumulator: list,
         path: str = "",
+        collection_type: Optional[str] = None,   # CHANGE A ─ passed through to corrector
     ):
         if isinstance(doc, dict):
             new_doc = {}
@@ -246,6 +250,7 @@ class ClinicalPipeline:
                         raw_text=v,
                         known_names=known_names,
                         transcript_id=f"{transcript_id}_{path}_{k}",
+                        collection_type=collection_type,   # CHANGE B ─ route to correct prompt
                     )
                     name_resolutions = self.name_mgr.resolve_names(
                         correction["all_detected_names"]
@@ -265,19 +270,21 @@ class ClinicalPipeline:
                     new_doc[k] = self._correct_doc_recursively(
                         v, known_names, transcript_id, results_accumulator,
                         f"{path}.{k}".strip("."),
+                        collection_type,   # CHANGE C ─ propagate down
                     )
                 elif isinstance(v, list):
                     new_doc[k] = [
                         self._correct_doc_recursively(
                             item, known_names, transcript_id, results_accumulator,
                             f"{path}.{k}[{i}]".strip("."),
+                            collection_type,   # CHANGE D ─ propagate down
                         ) if isinstance(item, dict) else item
                         for i, item in enumerate(v)
                     ]
                 else:
                     new_doc[k] = v
             return new_doc
-
+ 
         elif isinstance(doc, list):
             return [
                 self._correct_doc_recursively(
@@ -287,14 +294,14 @@ class ClinicalPipeline:
                 for i, item in enumerate(doc)
             ]
         return doc
-
+ 
     def _process_one(self, doc: dict) -> dict:
         transcript_id   = str(doc["_id"])
         collection_name = doc.get("_collection", "transcripts")
-
+ 
         self._mark_status(transcript_id, "processing", collection_name)
         logger.info(f"[{transcript_id}] Processing from '{collection_name}'…")
-
+ 
         # ── Step A: Build known_names dict ────────────────────────────────────
         #
         # Priority (later entries overwrite earlier, so highest-priority is last):
@@ -303,7 +310,7 @@ class ClinicalPipeline:
         #   3. Names found in this doc (contextual hints)
         #
         known_names: dict = {}
-
+ 
         # 1. name_memory (previously learned / human-validated corrections)
         try:
             nm_names = self.name_mgr.get_names_for_prompt()
@@ -311,7 +318,7 @@ class ClinicalPipeline:
                 known_names.update(nm_names)
         except Exception as e:
             logger.warning(f"[{transcript_id}] name_memory fetch failed: {e}")
-
+ 
         # 2. Live nurses + patients from DB  ← THE KEY ADDITION
         #    These are the ground-truth spellings and must not be corrupted.
         try:
@@ -325,31 +332,32 @@ class ClinicalPipeline:
             logger.error(
                 f"[{transcript_id}] Live name injection failed (pipeline continues): {e}"
             )
-
+ 
         # 3. Contextual names extracted from this specific document
         extracted_names = self._extract_names_recursively(doc)
         for name in extracted_names:
             if name and isinstance(name, str):
                 # Only add if not already in known_names (don't overwrite DB truth)
                 known_names.setdefault(name.strip(), [])
-
+ 
         # ── Step B: Persist nurse/staff names from staffhandovers ─────────────
         if collection_name == "staffhandovers":
             for name in extracted_names:
                 if name:
                     self.name_mgr._insert_new_name(name)
-
+ 
         # ── Step C: Recurse through the document, correcting targeted fields ──
         results_accumulator: list = []
         new_doc = self._correct_doc_recursively(
-            doc, known_names, transcript_id, results_accumulator, ""
+            doc, known_names, transcript_id, results_accumulator, "",
+            collection_type,   # CHANGE E ─ source collection drives prompt selection
         )
-
+ 
         # ── Step D: Mark done, stringify _id ──────────────────────────────────
         self._mark_status(transcript_id, "done", collection_name)
         if "_id" in new_doc:
             new_doc["_id"] = str(new_doc["_id"])
-
+ 
         logger.info(
             f"[{transcript_id}] Done — "
             f"{len(results_accumulator)} field(s) corrected."
@@ -370,7 +378,7 @@ class ClinicalPipeline:
             "names_injected":     list(set(extracted_names)),
             "corrections_made":   results_accumulator,
         }
-
+ 
     def _enqueue_reviews(
         self,
         transcript_id: str,
@@ -395,7 +403,7 @@ class ClinicalPipeline:
                     original_name=original,
                     suggested_name=corrected,
                 )
-
+ 
     def _fetch_pending(self, limit: int) -> list:
         """
         Fetch unprocessed documents across all target collections.
@@ -404,7 +412,7 @@ class ClinicalPipeline:
         """
         skip_statuses = {"done", "processing"}
         all_docs: list = []
-
+ 
         for col_name in ORDERED_COLLECTIONS:
             col  = get_collection(col_name, self.config_path)
             docs = list(
@@ -415,29 +423,29 @@ class ClinicalPipeline:
             all_docs.extend(docs)
             if len(all_docs) >= limit:
                 break
-
+ 
         return all_docs[:limit]
-
-
+ 
+ 
 # ─────────────────────────────────────────────
 # Async trigger helpers (used by server.py BackgroundTasks)
 # ─────────────────────────────────────────────
-
+ 
 _pipeline_instance: Optional[ClinicalPipeline] = None
-
-
+ 
+ 
 def get_pipeline() -> ClinicalPipeline:
     global _pipeline_instance
     if _pipeline_instance is None:
         _pipeline_instance = ClinicalPipeline()
     return _pipeline_instance
-
-
+ 
+ 
 async def trigger_on_save(transcript_id: str, collection_name: str) -> None:
     """
     Non-blocking trigger: runs process_single in a thread-pool executor
     so the HTTP response is returned immediately to the caller.
-
+ 
     Typical usage in server.py:
         background_tasks.add_task(trigger_on_save, new_id, collection)
     """
@@ -457,15 +465,15 @@ async def trigger_on_save(transcript_id: str, collection_name: str) -> None:
             f"in '{collection_name}': {e}",
             exc_info=True,
         )
-
-
+ 
+ 
 # ─────────────────────────────────────────────
 # FastAPI sub-router  (mounted in server.py)
 # ─────────────────────────────────────────────
-
+ 
 pipeline_router = APIRouter(prefix="/pipeline", tags=["Pipeline"])
-
-
+ 
+ 
 @pipeline_router.post("/run", summary="Trigger a batch pipeline run")
 async def trigger_pipeline_run():
     """
@@ -475,8 +483,8 @@ async def trigger_pipeline_run():
     pl    = get_pipeline()
     stats = pl.run_batch()
     return {"success": True, "stats": stats}
-
-
+ 
+ 
 @pipeline_router.post(
     "/run/{transcript_id}",
     summary="Process a specific document by ID",
@@ -491,13 +499,13 @@ async def trigger_single(
     """
     pl = get_pipeline()
     return pl.process_single(transcript_id, collection_name=collection)
-
-
+ 
+ 
 @pipeline_router.get("/status", summary="Pipeline configuration and per-collection counts")
 async def pipeline_status():
     """Return current pipeline configuration and document counts per collection."""
     pl = get_pipeline()
-
+ 
     collection_counts = {}
     for col_name in ORDERED_COLLECTIONS:
         col = get_collection(col_name, pl.config_path)
@@ -507,16 +515,16 @@ async def pipeline_status():
             "done":       col.count_documents({"status": "done"}),
             "error":      col.count_documents({"status": "error"}),
         }
-
+ 
     review_pending = pl.review_mgr.queue_col.count_documents({"status": "pending"})
-
+ 
     # ── Live name roster counts ────────────────────────────────────────────────
     live_summary = {}
     try:
         live_summary = pl.name_loader.get_summary()
     except Exception:
         pass
-
+ 
     return {
         "collections":          collection_counts,
         "review_queue_pending": review_pending,
@@ -530,8 +538,8 @@ async def pipeline_status():
             "fields_to_correct":     FIELDS_TO_CORRECT,
         },
     }
-
-
+ 
+ 
 @pipeline_router.post("/reseed-names", summary="Re-seed nurse + patient names into name_memory")
 async def reseed_names():
     """
@@ -549,8 +557,8 @@ async def reseed_names():
         }
     except Exception as e:
         return {"success": False, "error": str(e)}
-
-
+ 
+ 
 # ─────────────────────────────────────────────────────────────────────────────
 # TEST / DEBUG ROUTE
 #
@@ -567,7 +575,7 @@ async def reseed_names():
 #
 # Nothing is written to MongoDB.  No document status is changed.
 # ─────────────────────────────────────────────────────────────────────────────
-
+ 
 class TestPayload(BaseModel):
     transcript: str = Field(
         ...,
@@ -592,8 +600,8 @@ class TestPayload(BaseModel):
     organization_id: Optional[str] = Field(default=None, description="ObjectId string of the nursing home.")
     cms_id:          Optional[str] = Field(default=None, description="ObjectId string of the CMS company.")
     template_id:     Optional[str] = Field(default=None, description="ObjectId string of the template.")
-
-
+ 
+ 
 @pipeline_router.post(
     "/test",
     summary="[DEBUG] Test the correction pipeline with a custom transcript and prompt",
@@ -603,9 +611,9 @@ async def test_pipeline(payload: TestPayload):
     """
     Feed a wrong transcript and your own system prompt into the pipeline
     and see exactly what each correction layer does to it.
-
+ 
     **Nothing is saved to MongoDB.**
-
+ 
     Response sections:
     - `meta`            — what names and context terms were loaded
     - `context_pre`     — text after regex context-dictionary pass only (no LLM)
@@ -615,9 +623,9 @@ async def test_pipeline(payload: TestPayload):
     """
     pl  = get_pipeline()
     llm = OllamaClient(pl.config_path)
-
+ 
     t0 = time.time()
-
+ 
     # ── 1. Build known_names ─────────────────────────────────────────────────
     if payload.known_names_override is not None:
         known_names = payload.known_names_override
@@ -633,11 +641,11 @@ async def test_pipeline(payload: TestPayload):
         except Exception:
             pass
         names_source = "live_db"
-
+ 
     # ── 2. Build context_terms ────────────────────────────────────────────────
     context_terms: dict = {}
     ctx_applied_pre: list = []
-
+ 
     if payload.context_terms_override is not None:
         context_terms = payload.context_terms_override
         ctx_source = "override"
@@ -656,12 +664,12 @@ async def test_pipeline(payload: TestPayload):
         except ImportError:
             ctx_mgr = None
             ctx_source = "unavailable (context_dictionary.py not found)"
-
+ 
     # ── 3. Context dictionary pre-pass (regex only, no LLM) ──────────────────
     text_after_context = payload.transcript
     if ctx_mgr is not None:
         text_after_context, ctx_applied_pre = ctx_mgr.apply(payload.transcript)
-
+ 
     # ── 4. Raw LLM call with YOUR custom system prompt ────────────────────────
     # Build user message the same way OllamaClient does, but swap the system prompt
     # for whatever you sent in the payload — this lets you test module-specific
@@ -671,7 +679,7 @@ async def test_pipeline(payload: TestPayload):
         text_after_context,   # feed pre-corrected text
         merged_known,
     )
-
+ 
     raw_llm_result: dict = {}
     try:
         raw_response = llm._call_with_retry(payload.system_prompt, user_msg)
@@ -681,7 +689,7 @@ async def test_pipeline(payload: TestPayload):
             raw_llm_result = {"error": "LLM returned no response — check Ollama is running."}
     except Exception as e:
         raw_llm_result = {"error": str(e)}
-
+ 
     # ── 5. Full pipeline pass (chunking + standard system prompt + names) ─────
     pipeline_result: dict = {}
     try:
@@ -698,18 +706,18 @@ async def test_pipeline(payload: TestPayload):
         pipeline_result.pop("chunk_results", None)
     except Exception as e:
         pipeline_result = {"error": str(e)}
-
+ 
     elapsed = round(time.time() - t0, 2)
-
+ 
     # ── 6. Diff summary ────────────────────────────────────────────────────────
     original       = payload.transcript
     after_ctx      = text_after_context
     after_pipeline = pipeline_result.get("cleaned_text", "")
     after_raw_llm  = raw_llm_result.get("cleaned_text", "")
-
+ 
     def _changed(a: str, b: str) -> bool:
         return a.strip() != b.strip()
-
+ 
     return {
         "meta": {
             "elapsed_seconds":    elapsed,
