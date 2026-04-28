@@ -1,6 +1,3 @@
-
-Copy
-
 """
 pipeline.py — Clinical pipeline orchestrator (REST-triggered only).
  
@@ -290,6 +287,7 @@ class ClinicalPipeline:
                 self._correct_doc_recursively(
                     item, known_names, transcript_id, results_accumulator,
                     f"{path}[{i}]".strip("."),
+                    collection_type,   # CHANGE — propagate down
                 ) if isinstance(item, dict) else item
                 for i, item in enumerate(doc)
             ]
@@ -298,7 +296,9 @@ class ClinicalPipeline:
     def _process_one(self, doc: dict) -> dict:
         transcript_id   = str(doc["_id"])
         collection_name = doc.get("_collection", "transcripts")
- 
+        collection_type = collection_name
+        # Use collection name as type for prompt selection
+      
         self._mark_status(transcript_id, "processing", collection_name)
         logger.info(f"[{transcript_id}] Processing from '{collection_name}'…")
  
